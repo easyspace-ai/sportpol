@@ -90,3 +90,21 @@ type APIResponse[T any] struct {
 	Timestamp string `json:"timestamp"`
 	Cached    bool   `json:"cached"`
 }
+
+// MarketSellRequest is used by POST /trading/market-sell (outcome token, share amount).
+type MarketSellRequest struct {
+	TokenID string  `json:"tokenId"`
+	Shares  float64 `json:"shares"`
+	DryRun  bool    `json:"dryRun,omitempty"`
+}
+
+// CloseAllTradingRequest optional explicit sells (e.g. from UI positions); when empty, server uses positions store.
+type CloseAllTradingRequest struct {
+	Sells []CloseAllSellLeg `json:"sells,omitempty"`
+}
+
+// CloseAllSellLeg is one outcome to liquidate.
+type CloseAllSellLeg struct {
+	TokenID string  `json:"tokenId"`
+	Shares  float64 `json:"shares"`
+}

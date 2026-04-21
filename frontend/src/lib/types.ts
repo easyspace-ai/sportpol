@@ -54,6 +54,12 @@ export type MarketsSortDir = "asc" | "desc";
 export type PositionStatus = "pending" | "bought" | "stopped" | "sold";
 
 export interface Position {
+  /** When synced with backend paper positions */
+  paper?: boolean;
+  /** Backend `positions` store id (for arm / close / monitor) */
+  backendPositionId?: string;
+  /** Short outcome label, e.g. team name (shown as「湖人 73¢」) */
+  outcomeLabel?: string;
   marketId: string;
   /** CLOB token id for this outcome (Polymarket BUY target) */
   tokenId?: string;
@@ -74,7 +80,17 @@ export interface Position {
 }
 
 export interface WalletState {
+  /** Display address: Polymarket 代理钱包优先，否则 EOA */
   address: string | null;
-  privateKey: string | null; // 仅内存
-  usdcBalance: number; // mock
+  accountId: string | null;
+  /** 当前默认账户备注名（后端 label / name） */
+  accountLabel: string | null;
+  /**
+   * 后端返回的「展示用」美元余额：优先为 CLOB 抵押（可下单）；若 CLOB 查询失败会回退为 Polygon 链上 USDC，金额可能与可下单余额不一致。
+   */
+  usdcBalance: number;
+  /** Data API 资产组合估值（美元，与 Polymarket「资产组合」一致） */
+  portfolioValue: number;
+  /** 后端 balanceNote：说明余额来源（CLOB / 链上回退等），应用层应用其提示用户 */
+  balanceNote: string | null;
 }

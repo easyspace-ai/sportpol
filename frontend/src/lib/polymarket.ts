@@ -1,8 +1,21 @@
 import type { Market } from "./types";
 import { getTierForPrice } from "./calc";
 import type { GlobalParams } from "./types";
+import { useWalletStore } from "./store";
 
-const BACKEND_BASE = import.meta.env.VITE_BACKEND_BASE_URL || "http://localhost:8080";
+export const BACKEND_BASE = import.meta.env.VITE_BACKEND_BASE_URL || "http://localhost:8080";
+
+/** WebSocket base (http→ws, https→wss) for `/ws/board` live CLOB ticks. */
+export function wsBoardURL(): string {
+  const b = BACKEND_BASE.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
+  return `${b.replace(/\/$/, "")}/ws/board`;
+}
+
+/** WebSocket for `/ws/monitor` portfolio snapshots (same payload as GET /monitor/snapshot). */
+export function wsMonitorURL(): string {
+  const b = BACKEND_BASE.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
+  return `${b.replace(/\/$/, "")}/ws/monitor`;
+}
 
 interface HomeMarketItem {
   id: string;
@@ -88,6 +101,253 @@ export async function fetchBasketballMarkets(
     }
   }
 
-  // 仅保留有 tier 的赛事
-  return all.filter((m) => m.tier !== null);
+  // 保留全部 outcome，避免因 A/B/C 区间只命中一侧导致同场只剩一行
+  return all;
+}
+
+// --- Paper trading (test tab) ---
+
+export interface PaperOutcomeRef {
+  tokenId: string;
+  outcome: string;
+}
+
+export interface PaperResolvedMarket {
+  marketId: string;
+  question: string;
+  outcomes: PaperOutcomeRef[];
+}
+
+export interface PaperResolveResponse {
+  slug: string;
+  eventId: string;
+  title: string;
+  markets: PaperResolvedMarket[];
+}
+
+export async function resolvePaperEvent(url: string): Promise<PaperResolveResponse> {
+  const res = await fetch(`${BACKEND_BASE}/paper/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((body as { error?: string }).error || `resolve failed (${res.status})`);
+  }
+  return body as PaperResolveResponse;
+}
+
+export interface BackendPaperPosition {
+  id: string;
+  marketId: string;
+  eventId?: string;
+  tokenId: string;
+  shares: number;
+  avgEntryPrice: number;
+  costUsdc: number;
+  stopTrailPct: number;
+  outcomeLabel?: string;
+  state: string;
+  highWaterMark: number;
+  monitoringActive: boolean;
+  paper?: boolean;
+}
+
+export async function simulatePaperBuy(req: {
+  marketId: string;
+  eventId?: string;
+  tokenId: string;
+  usdc: number;
+  stopTrailPct: number;
+  arm: boolean;
+}): Promise<BackendPaperPosition> {
+  const res = await fetch(`${BACKEND_BASE}/paper/simulate-buy`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      marketId: req.marketId,
+      eventId: req.eventId,
+      tokenId: req.tokenId,
+      usdc: req.usdc,
+      stopTrailPct: req.stopTrailPct,
+      arm: req.arm,
+    }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((body as { error?: string }).error || `simulate-buy failed (${res.status})`);
+  }
+  return body as BackendPaperPosition;
+}
+
+export interface MonitorSnapshotPositionRow {
+  id: string;
+  marketId: string;
+  eventId?: string;
+  tokenId: string;
+  shares: number;
+  costUsdc: number;
+  stopTrailPct: number;
+  outcomeLabel?: string;
+  state: string;
+  monitoringActive: boolean;
+  highWaterMark: number;
+  bid?: number;
+  ask?: number;
+  mid?: number;
+  unrealizedMidUsdc: number;
+  paper?: boolean;
+}
+
+export interface MonitorSnapshot {
+  totalCostUsdc: number;
+  totalMarkValueBid: number;
+  unrealizedMidUsdc: number;
+  unrealizedPctMid: number;
+  globalTpThresholdUsdc: number;
+  globalTpProgressPct: number;
+  positions: MonitorSnapshotPositionRow[];
+  risk: { defaultStopTrailPct: number; globalTakeProfitPct: number };
+  timestamp: string;
+}
+
+export async function fetchMonitorSnapshot(): Promise<MonitorSnapshot> {
+  const res = await fetch(`${BACKEND_BASE}/monitor/snapshot`);
+  if (!res.ok) {
+    throw new Error(`snapshot failed (${res.status})`);
+  }
+  return res.json() as Promise<MonitorSnapshot>;
+}
+
+export async function startMonitorFeed(): Promise<void> {
+  const res = await fetch(`${BACKEND_BASE}/monitor/start`, { method: "POST" });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((body as { error?: string }).error || `monitor start failed (${res.status})`);
+  }
+}
+
+export async function stopMonitorFeed(): Promise<void> {
+  const res = await fetch(`${BACKEND_BASE}/monitor/stop`, { method: "POST" });
+  if (!res.ok) {
+    throw new Error(`monitor stop failed (${res.status})`);
+  }
+}
+
+export async function armPosition(positionId: string): Promise<BackendPaperPosition> {
+  const res = await fetch(`${BACKEND_BASE}/positions/${encodeURIComponent(positionId)}/arm`, {
+    method: "POST",
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((body as { error?: string }).error || `arm failed (${res.status})`);
+  }
+  return body as BackendPaperPosition;
+}
+
+export async function fetchPositions(paper?: boolean): Promise<BackendPaperPosition[]> {
+  const u = new URL(`${BACKEND_BASE}/positions`);
+  if (paper === true) u.searchParams.set("paper", "true");
+  if (paper === false) u.searchParams.set("paper", "false");
+  const res = await fetch(u.toString());
+  if (!res.ok) {
+    throw new Error(`positions failed (${res.status})`);
+  }
+  return res.json() as Promise<BackendPaperPosition[]>;
+}
+
+// --- Backend trading accounts (JSON on server; LAN-only) ---
+
+export interface BackendAccountView {
+  id: string;
+  label: string;
+  eoaAddress: string;
+  proxyWalletAddress?: string;
+  isDefault: boolean;
+  /** CLOB 现金（抵押） */
+  usdcBalance: number;
+  /** Data API 持仓价值合计 */
+  portfolioValue: number;
+  balanceNote: string;
+  hasClobCredentials: boolean;
+}
+
+export interface AccountsListResponse {
+  defaultId: string;
+  accounts: BackendAccountView[];
+}
+
+export interface CreateBackendAccountRequest {
+  label?: string;
+  evmPrivateKey: string;
+}
+
+export async function fetchAccountsList(): Promise<AccountsListResponse> {
+  const res = await fetch(`${BACKEND_BASE}/api/accounts`);
+  if (!res.ok) {
+    throw new Error(`accounts list failed (${res.status})`);
+  }
+  return res.json() as Promise<AccountsListResponse>;
+}
+
+/** Sync header / 资金池用的默认账户展示（失败时保留上次状态）。返回列表供下拉等使用。 */
+export async function syncWalletFromBackend(): Promise<AccountsListResponse | null> {
+  try {
+    const data = await fetchAccountsList();
+    const def = data.accounts.find((a) => a.isDefault) ?? data.accounts[0];
+    if (def) {
+      const raw = (def.proxyWalletAddress || def.eoaAddress || "").trim();
+      const label = def.label?.trim() || null;
+      useWalletStore.getState().setWallet({
+        address: raw || null,
+        accountId: def.id,
+        accountLabel: label,
+        usdcBalance: def.usdcBalance,
+        portfolioValue: def.portfolioValue ?? 0,
+        balanceNote: def.balanceNote?.trim() || null,
+      });
+    } else {
+      useWalletStore.getState().disconnect();
+    }
+    return data;
+  } catch {
+    /* backend 不可达时不清空，避免闪烁 */
+    return null;
+  }
+}
+
+export async function createBackendAccount(
+  req: CreateBackendAccountRequest,
+): Promise<BackendAccountView> {
+  const res = await fetch(`${BACKEND_BASE}/api/accounts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((body as { error?: string }).error || `create account failed (${res.status})`);
+  }
+  return body as BackendAccountView;
+}
+
+export async function deleteBackendAccount(id: string): Promise<void> {
+  const res = await fetch(`${BACKEND_BASE}/api/accounts/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((body as { error?: string }).error || `delete failed (${res.status})`);
+  }
+}
+
+export async function setDefaultBackendAccount(id: string): Promise<void> {
+  const res = await fetch(`${BACKEND_BASE}/api/accounts/${encodeURIComponent(id)}/default`, {
+    method: "POST",
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((body as { error?: string }).error || `set default failed (${res.status})`);
+  }
 }

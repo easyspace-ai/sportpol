@@ -19,6 +19,13 @@ type Config struct {
 
 	Logging Logging
 
+	// AccountsFile is JSON path for trading accounts (relative to process cwd unless absolute).
+	AccountsFile string
+	// PositionsFile persists open positions + risk config (JSON). Set to "-" for memory-only.
+	PositionsFile string
+	// PolygonRPCURL optional JSON-RPC endpoint for USDC.e balance reads (e.g. https://polygon-rpc.com).
+	PolygonRPCURL string
+
 	PolymarketGammaURL string
 	PolymarketCLOBURL  string
 	PolymarketHTTPProxy string
@@ -34,6 +41,15 @@ type Config struct {
 func Load() Config {
 	return Config{
 		Port: getEnvInt("PORT", 8080),
+		AccountsFile: getEnv(
+			"ACCOUNTS_FILE",
+			"data/derived-credentials.json",
+		),
+		PositionsFile: getEnv(
+			"POSITIONS_FILE",
+			"data/positions-state.json",
+		),
+		PolygonRPCURL: strings.TrimSpace(getEnv("POLYGON_RPC_URL", "")),
 		Logging: Logging{
 			Level:    strings.ToUpper(strings.TrimSpace(getEnv("LOG_LEVEL", "INFO"))),
 			Format:   strings.ToLower(strings.TrimSpace(getEnv("LOG_FORMAT", "text"))),

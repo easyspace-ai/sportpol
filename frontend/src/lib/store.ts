@@ -35,10 +35,21 @@ interface WalletStore extends WalletState {
 
 export const useWalletStore = create<WalletStore>((set) => ({
   address: null,
-  privateKey: null,
-  usdcBalance: 5000, // mock 余额
+  accountId: null,
+  accountLabel: null,
+  usdcBalance: 0,
+  portfolioValue: 0,
+  balanceNote: null,
   setWallet: (w) => set((s) => ({ ...s, ...w })),
-  disconnect: () => set({ address: null, privateKey: null }),
+  disconnect: () =>
+    set({
+      address: null,
+      accountId: null,
+      accountLabel: null,
+      usdcBalance: 0,
+      portfolioValue: 0,
+      balanceNote: null,
+    }),
 }));
 
 interface MarketStore {
@@ -79,6 +90,8 @@ interface PositionsStore {
   positions: Position[];
   open: (p: Position) => void;
   patch: (marketId: string, patch: Partial<Position>) => void;
+  /** Replace list from GET /positions (live hydrate). */
+  replaceFromBackend: (list: Position[]) => void;
   closeOne: (marketId: string) => void;
   closeAll: () => void;
 }
@@ -91,6 +104,7 @@ export const usePositionsStore = create<PositionsStore>((set) => ({
         ? s.positions
         : [...s.positions, p],
     })),
+  replaceFromBackend: (list) => set({ positions: list }),
   patch: (marketId, patch) =>
     set((s) => ({
       positions: s.positions.map((p) => (p.marketId === marketId ? { ...p, ...patch } : p)),

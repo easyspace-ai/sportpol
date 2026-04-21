@@ -22,6 +22,10 @@ type PolymarketGateway interface {
 	GetOrder(ctx context.Context, id string) (*clobtypes.OrderResponse, error)
 	PlaceMarketSellShares(ctx context.Context, tokenID string, shares float64, orderType clobtypes.OrderType) (*clobtypes.OrderResponse, error)
 	CancelAll(ctx context.Context) (clobtypes.CancelAllResponse, error)
+	// ListOrders returns authenticated CLOB orders (open + history per API filters).
+	ListOrders(ctx context.Context, req *clobtypes.OrdersRequest) (clobtypes.OrdersResponse, error)
+	// ListTrades returns authenticated CLOB trades.
+	ListTrades(ctx context.Context, req *clobtypes.TradesRequest) (clobtypes.TradesResponse, error)
 	PublicCLOBWS() (ws.Client, error)
 	CLOBWS() (ws.Client, error)
 }

@@ -42,12 +42,28 @@ export function passesDepthCheck(m: Market, params: GlobalParams): boolean {
   return m.askDepth >= need;
 }
 
-export function formatUSD(n: number): string {
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-    maximumFractionDigits: 2,
-  }).format(n);
+const usdFormatter = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+/**
+ * Formats a dollar amount for display: thousands separators + exactly 2 decimal places (e.g. $9,475,066.00).
+ * Accepts numbers or numeric strings from APIs; non-finite values show as $0.00.
+ */
+export function formatUSD(n: number | string | null | undefined): string {
+  const x =
+    typeof n === "string"
+      ? Number(n.trim().replace(/,/g, ""))
+      : typeof n === "number"
+        ? n
+        : Number(n);
+  if (!Number.isFinite(x)) {
+    return usdFormatter.format(0);
+  }
+  return usdFormatter.format(x);
 }
 
 export function formatPct(n: number, digits = 2): string {

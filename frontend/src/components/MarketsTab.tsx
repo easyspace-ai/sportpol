@@ -1,6 +1,5 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import {
-  ArrowDownUp,
   ChevronRight,
   LayoutGrid,
   Loader2,
@@ -30,21 +29,10 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import {
-  useMarketStore,
-  useParamsStore,
-  usePositionsStore,
-  useWalletStore,
-} from "@/lib/store";
-import { fetchBasketballMarkets } from "@/lib/polymarket";
+import { useMarketStore, useParamsStore, usePositionsStore, useWalletStore } from "@/lib/store";
+import { armPosition, fetchBasketballMarkets, startMonitorFeed } from "@/lib/polymarket";
 import {
   computeSuggestedAmounts,
   formatNBATipOffET,
@@ -52,35 +40,46 @@ import {
   formatUSD,
   passesDepthCheck,
 } from "@/lib/calc";
-import type { Market, MarketsSortDir, MarketsSortKey, PriceTier } from "@/lib/types";
+import type { Market, TierConfig } from "@/lib/types";
 import {
   baseMatchTitle,
+  groupMarketsForDisplay,
   orderLegsForDisplay,
   outcomeShortLabel,
   sortGameRows,
-  gameRowsByTier,
   type GameRow,
 } from "@/lib/gameRows";
+import { orderIdFromResponse, parseMarketBuyFill } from "@/lib/orderFill";
 import { cn } from "@/lib/utils";
+import { toast } from "sonner";
+import { closeAllTrading, getOrder, placeMarketBuy, registerBackendPosition } from "@/lib/tradingApi";
+import { useBoardPriceStream } from "@/lib/useBoardPriceStream";
 
-function TwoLineMetric({
-  legs,
-  renderLine,
-}: {
-  legs: Market[];
-  renderLine: (m: Market) => ReactNode;
-}) {
-  const ordered = orderLegsForDisplay(legs);
-  return (
-    <div className="flex flex-col gap-1 text-right">
-      {ordered.map((m) => (
-        <div key={m.id} className="flex items-center justify-end gap-2 text-xs leading-tight">
-          <span className="max-w-[100px] shrink truncate text-muted-foreground">{outcomeShortLabel(m)}</span>
-          <div className="tabular-nums">{renderLine(m)}</div>
-        </div>
-      ))}
-    </div>
+/** 可交易筛选：热门侧现价 ≤ 90¢（即 decimal ≤ 0.90） */
+const TRADEABLE_MAX_PRICE = 0.9;
+
+function isGameTradeable(row: GameRow): boolean {
+  const top = orderLegsForDisplay(row.legs)[0];
+  if (!top) return false;
+  return top.midPrice <= TRADEABLE_MAX_PRICE;
+}
+
+function suggestedInputClass(m: Market, amount: number, size: "sm" | "md" = "sm") {
+  const filled = m.midPrice > 0.5 && amount > 0;
+  return cn(
+    "text-right tabular-nums",
+    size === "sm" && "h-7 w-24",
+    size === "md" && "h-8 w-28",
+    filled && "border-emerald-500/40 bg-emerald-500/10 dark:bg-emerald-500/15",
   );
+}
+
+/** 热门侧所在价格区间（全局参数里的 A/B/C），展示在「赛事」列 */
+function favoriteTierCaption(favorite: Market, tiers: TierConfig[]): string {
+  if (!favorite.tier) return "价格区间：未命中 A / B / C（热门侧不在配置区间内）";
+  const cfg = tiers.find((x) => x.id === favorite.tier);
+  if (!cfg) return "价格区间：—";
+  return `区间 ${favorite.tier} · ${cfg.label} ${cfg.min.toFixed(2)} – ${cfg.max.toFixed(2)} · 占资金 ${cfg.allocPct}%`;
 }
 
 function PolymarketLink({ url }: { url?: string }) {
@@ -103,14 +102,26 @@ function PolymarketLink({ url }: { url?: string }) {
 export function MarketsTab() {
   const params = useParamsStore((s) => s.params);
   const wallet = useWalletStore();
-  const { markets, openPrices, lastUpdated, loading, error, setMarkets, patchMarket, setLoading, setError } =
-    useMarketStore();
+  const {
+    markets,
+    openPrices,
+    lastUpdated,
+    loading,
+    error,
+    setMarkets,
+    patchMarket,
+    setLoading,
+    setError,
+  } = useMarketStore();
   const { open: openPosition, positions } = usePositionsStore();
 
   const [refreshing, setRefreshing] = useState(false);
-  const [sortKey, setSortKey] = useState<MarketsSortKey>("start");
-  const [sortDir, setSortDir] = useState<MarketsSortDir>("asc");
   const [viewMode, setViewMode] = useState<"table" | "card">("table");
+  /** Single-row buy in flight */
+  const [pendingMarketId, setPendingMarketId] = useState<string | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [closeBusy, setCloseBusy] = useState(false);
+  const [listFilter, setListFilter] = useState<"all" | "tradeable">("all");
 
   const refresh = async () => {
     setRefreshing(true);
@@ -141,42 +152,117 @@ export function MarketsTab() {
     [markets, params, wallet.usdcBalance],
   );
 
-  const groupedGames = useMemo(() => {
-    const g = gameRowsByTier(enriched);
-    (["A", "B", "C"] as const).forEach((t) => {
-      g[t] = sortGameRows(g[t], sortKey, sortDir);
-    });
-    return g;
-  }, [enriched, sortKey, sortDir]);
+  const { connected: boardLive } = useBoardPriceStream(enriched);
 
-  const hasDisplayRows = useMemo(
-    () => (["A", "B", "C"] as const).some((t) => groupedGames[t].length > 0),
-    [groupedGames],
+  /** 不按区间分块；整表按开赛时间（早 → 晚）排列 */
+  const flatGameRows = useMemo(
+    () => sortGameRows(groupMarketsForDisplay(enriched), "start", "asc"),
+    [enriched],
   );
 
-  const totalPlanned = enriched.reduce(
-    (s, m) => s + (m.customAmount ?? m.suggestedAmount),
-    0,
+  const allGameCount = flatGameRows.length;
+  const tradeableGameCount = useMemo(
+    () => flatGameRows.filter(isGameTradeable).length,
+    [flatGameRows],
+  );
+
+  const filteredGameRows = useMemo(
+    () => (listFilter === "all" ? flatGameRows : flatGameRows.filter(isGameTradeable)),
+    [flatGameRows, listFilter],
+  );
+
+  const visibleMarketIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const row of filteredGameRows) {
+      for (const leg of row.legs) {
+        ids.add(leg.id);
+      }
+    }
+    return ids;
+  }, [filteredGameRows]);
+
+  const hasAnyGames = flatGameRows.length > 0;
+  const hasDisplayRows = filteredGameRows.length > 0;
+
+  const totalPlanned = useMemo(
+    () =>
+      enriched
+        .filter((m) => visibleMarketIds.has(m.id))
+        .reduce((s, m) => s + (m.customAmount ?? m.suggestedAmount), 0),
+    [enriched, visibleMarketIds],
   );
   const heldIds = new Set(positions.filter((p) => p.status === "bought").map((p) => p.marketId));
 
-  const buyMarket = (m: Market) => {
+  /** Backend CLOB buy + register monitor position + local UI state. */
+  const submitBuy = async (m: Market) => {
     const amount = m.customAmount ?? m.suggestedAmount;
-    if (amount <= 0 || !m.tier) return;
-    const tierCfg = params.tiers.find((t) => t.id === m.tier)!;
-    const stopLoss = m.customStopLoss ?? tierCfg.defaultStopLoss;
-    openPosition({
+    if (amount <= 0) return;
+    const tokenId = m.yesTokenId?.trim();
+    if (!tokenId) {
+      throw new Error("该市场缺少 outcome token，无法下单");
+    }
+    const entry = m.bestAsk > 0 ? m.bestAsk : m.midPrice;
+    if (!(entry > 0)) {
+      throw new Error("盘口价格无效");
+    }
+    const tier = m.tier ?? "C";
+    const tierCfg = params.tiers.find((t) => t.id === tier);
+    if (!tierCfg) {
+      throw new Error("区间配置缺失");
+    }
+    const stopLoss = m.customStopLoss ?? tierCfg.defaultStopLoss ?? params.defaultStopLossPct;
+    const trailFrac = stopLoss > 1 ? stopLoss / 100 : stopLoss;
+
+    const orderResp = await placeMarketBuy({
+      tokenId,
+      amountUsdc: amount,
+      idempotencyKey: crypto.randomUUID(),
+    });
+
+    let fill = parseMarketBuyFill(orderResp as Record<string, unknown>, amount, entry);
+    const oid = orderIdFromResponse(orderResp as Record<string, unknown>);
+    if (oid) {
+      try {
+        const refreshed = await getOrder(oid);
+        fill = parseMarketBuyFill(refreshed as Record<string, unknown>, amount, entry);
+      } catch {
+        /* 使用首次返回的成交字段 */
+      }
+    }
+
+    const reg = await registerBackendPosition({
       marketId: m.id,
-      tokenId: m.yesTokenId,
+      eventId: m.eventId,
+      tokenId,
+      shares: fill.shares,
+      avgEntryPrice: fill.avgPrice,
+      costUsdc: fill.costUsdc,
+      stopTrailPct: trailFrac,
+      outcomeLabel: outcomeShortLabel(m),
+      paper: false,
+    });
+
+    await armPosition(reg.id);
+    try {
+      await startMonitorFeed();
+    } catch {
+      /* no other positions yet or feed error — user can start from 测试 tab */
+    }
+
+    openPosition({
+      backendPositionId: reg.id,
+      outcomeLabel: outcomeShortLabel(m),
+      marketId: m.id,
+      tokenId,
       question: m.question,
       league: m.league,
-      tier: m.tier,
+      tier,
       side: "YES",
-      entryPrice: m.bestAsk,
-      currentPrice: m.bestAsk,
-      highWaterMark: m.bestAsk,
-      amountUSDC: amount,
-      shares: amount / m.bestAsk,
+      entryPrice: fill.avgPrice,
+      currentPrice: fill.avgPrice,
+      highWaterMark: fill.avgPrice,
+      amountUSDC: fill.costUsdc,
+      shares: fill.shares,
       stopLossPct: stopLoss,
       status: "bought",
       pnl: 0,
@@ -185,17 +271,93 @@ export function MarketsTab() {
     });
   };
 
-  const buyAll = () => {
-    for (const m of enriched) {
-      if (heldIds.has(m.id)) continue;
-      if (!passesDepthCheck(m, params)) continue;
-      if (m.spread > params.maxSpread) continue;
-      if ((m.customAmount ?? m.suggestedAmount) <= 0) continue;
-      buyMarket(m);
+  const buyMarket = async (m: Market) => {
+    if (pendingMarketId || batchBusy) return;
+    setPendingMarketId(m.id);
+    try {
+      await submitBuy(m);
+      toast.success("买入已提交", { description: m.question.slice(0, 80) });
+    } catch (e) {
+      toast.error((e as Error).message || "下单失败");
+    } finally {
+      setPendingMarketId(null);
     }
   };
 
-  const defaultDirForSort = (k: MarketsSortKey): MarketsSortDir => (k === "start" ? "asc" : "desc");
+  const clearAllAmounts = () => {
+    if (batchBusy || closeBusy || pendingMarketId) return;
+    for (const m of markets) {
+      patchMarket(m.id, { customAmount: 0 });
+    }
+    toast.success("已清空", { description: "所有盘口的建议金额已设为 0" });
+  };
+
+  const fillAllByRules = () => {
+    if (batchBusy || closeBusy || pendingMarketId) return;
+    const next = computeSuggestedAmounts(markets, params, wallet.usdcBalance);
+    for (const m of next) {
+      patchMarket(m.id, { customAmount: m.suggestedAmount });
+    }
+    toast.success("已填充", { description: "已按资金池与区间规则写入建议金额" });
+  };
+
+  const buyAll = async () => {
+    const legs: Market[] = [];
+    for (const row of filteredGameRows) {
+      for (const m of orderLegsForDisplay(row.legs)) {
+        if (heldIds.has(m.id)) continue;
+        if (!passesDepthCheck(m, params)) continue;
+        if (m.spread > params.maxSpread) continue;
+        if ((m.customAmount ?? m.suggestedAmount) <= 0) continue;
+        if (!m.yesTokenId?.trim()) continue;
+        legs.push(m);
+      }
+    }
+    if (legs.length === 0) {
+      toast.message("没有可批量买入的盘口（检查金额、价差、深度）");
+      return;
+    }
+    setBatchBusy(true);
+    let ok = 0;
+    const errs: string[] = [];
+    for (const m of legs) {
+      try {
+        await submitBuy(m);
+        ok++;
+      } catch (e) {
+        errs.push(`${outcomeShortLabel(m)}: ${(e as Error).message}`);
+      }
+    }
+    setBatchBusy(false);
+    if (errs.length === 0) {
+      toast.success(`批量买入完成`, { description: `成功 ${ok} 笔` });
+    } else {
+      toast.warning(`批量买入结束：成功 ${ok}，失败 ${errs.length}`, {
+        description: errs.slice(0, 3).join("；") + (errs.length > 3 ? "…" : ""),
+      });
+    }
+  };
+
+  const handleCloseAll = async () => {
+    const bought = positions.filter((p) => p.status === "bought" && p.tokenId && p.shares > 0);
+    if (bought.length === 0) {
+      usePositionsStore.getState().closeAll();
+      toast.message("本地无持仓");
+      return;
+    }
+    setCloseBusy(true);
+    try {
+      await closeAllTrading(
+        bought.map((p) => ({ tokenId: p.tokenId as string, shares: p.shares })),
+      );
+      usePositionsStore.getState().closeAll();
+      toast.success("平仓请求已提交", { description: `${bought.length} 个 outcome` });
+    } catch (e) {
+      toast.error((e as Error).message || "平仓失败");
+    } finally {
+      setCloseBusy(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -203,41 +365,39 @@ export function MarketsTab() {
         <div>
           <h2 className="text-lg font-semibold">明日篮球赛事</h2>
           <p className="text-xs text-muted-foreground">
-            {lastUpdated ? `已更新 ${new Date(lastUpdated).toLocaleTimeString()}` : "尚未拉取"} ·
-            自动刷新 {params.refreshIntervalSec}s · 联赛 {params.leagues.join(" / ")}
+            <span>
+              {lastUpdated ? `已更新 ${new Date(lastUpdated).toLocaleTimeString()}` : "尚未拉取"}
+            </span>
+            {" · 盘口 "}
+            <span className={boardLive ? "text-emerald-600 dark:text-emerald-400" : ""}>
+              WebSocket {boardLive ? "已连接" : "未连接"}
+            </span>
+            {` （约 2s 推送 CLOB 买一/卖一/中间价）· 列表深度/成交量 自动刷新 ${params.refreshIntervalSec}s · 联赛 ${params.leagues.join(" / ")} · 列表按开赛时间（早 → 晚）`}
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-end gap-2">
           {enriched.length > 0 ? (
             <>
-              <Select
-                value={sortKey}
+              <Tabs
+                value={listFilter}
                 onValueChange={(v) => {
-                  const k = v as MarketsSortKey;
-                  setSortKey(k);
-                  setSortDir(defaultDirForSort(k));
+                  if (v === "all" || v === "tradeable") setListFilter(v);
                 }}
+                className="w-auto shrink-0"
               >
-                <SelectTrigger className="h-9 w-[168px]">
-                  <SelectValue placeholder="排序" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="start">开赛时间</SelectItem>
-                  <SelectItem value="open">开盘价</SelectItem>
-                  <SelectItem value="depth">订单深度（卖盘）</SelectItem>
-                  <SelectItem value="volume">24h 成交量</SelectItem>
-                </SelectContent>
-              </Select>
-              <Button
-                type="button"
-                variant="outline"
-                size="icon"
-                className="size-9 shrink-0"
-                title={sortDir === "asc" ? "当前升序，点击切为降序" : "当前降序，点击切为升序"}
-                onClick={() => setSortDir((d) => (d === "asc" ? "desc" : "asc"))}
-              >
-                <ArrowDownUp className="size-4" />
-              </Button>
+                <TabsList className="h-9">
+                  <TabsTrigger value="all" className="gap-1 px-2.5 text-xs sm:text-sm">
+                    全部
+                    <span className="tabular-nums text-muted-foreground">({allGameCount})</span>
+                  </TabsTrigger>
+                  <TabsTrigger value="tradeable" className="gap-1 px-2.5 text-xs sm:text-sm">
+                    可交易
+                    <span className="tabular-nums text-muted-foreground">
+                      ({tradeableGameCount})
+                    </span>
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
               <ToggleGroup
                 type="single"
                 value={viewMode}
@@ -280,311 +440,347 @@ export function MarketsTab() {
         <div className="flex h-40 items-center justify-center text-muted-foreground">
           <Loader2 className="mr-2 size-4 animate-spin" /> 拉取 Polymarket 行情中…
         </div>
-      ) : enriched.length === 0 || !hasDisplayRows ? (
+      ) : enriched.length === 0 || !hasAnyGames ? (
         <div className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
-          暂无符合价格区间的篮球赛事。可以去「全局参数」放宽区间或更换联赛。
+          暂无篮球赛事行情。请稍后刷新，或在「全局参数」中检查联赛设置。
         </div>
       ) : (
-        (["A", "B", "C"] as PriceTier[]).map((tierId) => {
-          const cfg = params.tiers.find((t) => t.id === tierId)!;
-          const list = groupedGames[tierId];
-          if (list.length === 0) return null;
-          return (
-            <section key={tierId} className="overflow-hidden rounded-xl border bg-card">
-              <div className="flex items-center justify-between border-b bg-[color:var(--surface-2)] px-4 py-2">
-                <div className="flex items-center gap-2">
-                  <span className="rounded-md bg-primary/15 px-2 py-0.5 text-xs font-semibold text-primary">
-                    区间 {tierId}
-                  </span>
-                  <span className="text-sm font-medium">{cfg.label}</span>
-                  <span className="text-xs text-muted-foreground tabular-nums">
-                    {cfg.min.toFixed(2)} – {cfg.max.toFixed(2)} · 占资金 {cfg.allocPct}%
-                  </span>
-                </div>
-                <div className="text-xs text-muted-foreground">{list.length} 场</div>
-              </div>
-              {viewMode === "table" ? (
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead className="min-w-[220px]">赛事</TableHead>
-                      <TableHead className="w-[108px] whitespace-nowrap">Polymarket</TableHead>
-                      <TableHead className="text-right">开盘</TableHead>
-                      <TableHead className="text-right">现价</TableHead>
-                      <TableHead className="text-right">价差</TableHead>
-                      <TableHead className="text-right">深度</TableHead>
-                      <TableHead className="text-right">24h 量</TableHead>
-                      <TableHead className="text-right">建议金额</TableHead>
-                      <TableHead className="text-right">止损 %</TableHead>
-                      <TableHead className="text-right">操作</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {list.map((row: GameRow) => {
-                      const { legs, favorite } = row;
-                      const held = heldIds.has(favorite.id);
-                      const spreadOk = favorite.spread <= params.maxSpread;
-                      const depthOk = passesDepthCheck(favorite, params);
-                      const amount = favorite.customAmount ?? favorite.suggestedAmount;
-                      const stopLoss = favorite.customStopLoss ?? cfg.defaultStopLoss;
-                      const topId = orderLegsForDisplay(legs)[0]?.id;
-                      return (
-                        <TableRow key={row.key}>
-                          <TableCell>
-                            <div className="font-medium leading-tight">{baseMatchTitle(favorite)}</div>
-                            {favorite.chineseSubtitle ? (
-                              <div className="mt-0.5 text-[11px] text-muted-foreground">
-                                {favorite.chineseSubtitle}
-                              </div>
-                            ) : null}
-                            <div className="mt-0.5 text-[11px] text-muted-foreground">
-                              {favorite.league} · {formatNBATipOffET(favorite.startTime)}
-                            </div>
-                            <div className="mt-1 text-[10px] text-muted-foreground">
-                              两侧为同一 moneyline 的两个 outcome；仅对价高一侧可下单
-                            </div>
-                          </TableCell>
-                          <TableCell>
-                            <PolymarketLink url={favorite.polymarketUrl} />
-                          </TableCell>
-                          <TableCell className="align-top text-muted-foreground">
-                            <TwoLineMetric
-                              legs={legs}
-                              renderLine={(m) => (
-                                <span className={m.id === topId ? "font-semibold text-foreground" : ""}>
-                                  {formatPrice(m.openPrice)}
-                                </span>
-                              )}
-                            />
-                          </TableCell>
-                          <TableCell className="align-top">
-                            <TwoLineMetric
-                              legs={legs}
-                              renderLine={(m) => (
-                                <span className={m.id === topId ? "font-semibold" : ""}>
-                                  {formatPrice(m.midPrice)}
-                                </span>
-                              )}
-                            />
-                          </TableCell>
-                          <TableCell className="align-top">
-                            <TwoLineMetric
-                              legs={legs}
-                              renderLine={(m) => {
-                                const ok = m.spread <= params.maxSpread;
-                                return (
-                                  <span
-                                    className={cn(
-                                      ok ? "text-muted-foreground" : "text-[color:var(--warning)]",
-                                    )}
-                                  >
-                                    {(m.spread * 100).toFixed(2)}%
-                                  </span>
-                                );
-                              }}
-                            />
-                          </TableCell>
-                          <TableCell className="align-top">
-                            <TwoLineMetric
-                              legs={legs}
-                              renderLine={(m) => {
-                                const ok = passesDepthCheck(m, params);
-                                return (
-                                  <span className={cn(ok ? "text-muted-foreground" : "text-[color:var(--warning)]")}>
-                                    {formatUSD(m.askDepth)}
-                                  </span>
-                                );
-                              }}
-                            />
-                          </TableCell>
-                          <TableCell className="align-top text-muted-foreground">
-                            <TwoLineMetric
-                              legs={legs}
-                              renderLine={(m) => <span>{formatUSD(m.volume24h ?? 0)}</span>}
-                            />
-                          </TableCell>
-                          <TableCell className="text-right align-middle">
-                            <Input
-                              type="number"
-                              value={amount}
-                              onChange={(e) =>
-                                patchMarket(favorite.id, {
-                                  customAmount: Number(e.target.value),
-                                })
-                              }
-                              className="h-7 w-24 text-right tabular-nums"
-                            />
-                          </TableCell>
-                          <TableCell className="text-right align-middle">
-                            <Input
-                              type="number"
-                              value={stopLoss}
-                              onChange={(e) =>
-                                patchMarket(favorite.id, {
-                                  customStopLoss: Number(e.target.value),
-                                })
-                              }
-                              className="h-7 w-16 text-right tabular-nums"
-                            />
-                          </TableCell>
-                          <TableCell className="text-right align-middle">
-                            <Button
-                              size="sm"
-                              variant={held ? "secondary" : "default"}
-                              disabled={held || !spreadOk || !depthOk || amount <= 0}
-                              onClick={() => buyMarket(favorite)}
-                            >
-                              {held ? "已持仓" : "买入"}
-                            </Button>
-                          </TableCell>
-                        </TableRow>
-                      );
-                    })}
-                  </TableBody>
-                </Table>
-              ) : (
-                <div className="grid gap-3 p-4 sm:grid-cols-1 xl:grid-cols-2">
-                  {list.map((row: GameRow) => {
-                    const { legs, favorite } = row;
-                    const held = heldIds.has(favorite.id);
-                    const spreadOk = favorite.spread <= params.maxSpread;
-                    const depthOk = passesDepthCheck(favorite, params);
-                    const amount = favorite.customAmount ?? favorite.suggestedAmount;
-                    const stopLoss = favorite.customStopLoss ?? cfg.defaultStopLoss;
-                    const topId = orderLegsForDisplay(legs)[0]?.id;
+        <section className="overflow-hidden rounded-xl border bg-card">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-[color:var(--surface-2)] px-4 py-2.5">
+            <span className="text-sm text-muted-foreground">赛事列表</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs"
+                disabled={batchBusy || closeBusy || !!pendingMarketId || markets.length === 0}
+                onClick={clearAllAmounts}
+              >
+                一键清空
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs"
+                disabled={batchBusy || closeBusy || !!pendingMarketId || markets.length === 0}
+                onClick={fillAllByRules}
+              >
+                一键填充
+              </Button>
+              <span className="text-xs text-muted-foreground tabular-nums">
+                共 {filteredGameRows.length} 场
+                {listFilter === "tradeable" ? (
+                  <span className="ml-1 text-[11px] opacity-80">（热门价≤90¢）</span>
+                ) : null}
+              </span>
+            </div>
+          </div>
+          {!hasDisplayRows ? (
+            <div className="p-8 text-center text-sm text-muted-foreground">
+              当前「可交易」筛选下暂无赛事（热门侧现价需 ≤ 90¢）。
+            </div>
+          ) : viewMode === "table" ? (
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="min-w-[200px]">赛事</TableHead>
+                    <TableHead className="min-w-[72px]">名称</TableHead>
+                    <TableHead className="text-right">开盘</TableHead>
+                    <TableHead className="text-right">现价</TableHead>
+                    <TableHead className="text-right">价差</TableHead>
+                    <TableHead className="text-right">深度</TableHead>
+                    <TableHead className="text-right">24h 量</TableHead>
+                    <TableHead className="text-right">建议金额</TableHead>
+                    <TableHead className="text-right">止损 %</TableHead>
+                    <TableHead className="text-right">操作</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {filteredGameRows.map((row: GameRow) => {
+                    const { legs, favorite: eventRef } = row;
+                    const legsOrdered = orderLegsForDisplay(legs);
                     return (
-                      <div
-                        key={row.key}
-                        className="flex flex-col gap-3 rounded-lg border border-border/80 bg-[color:var(--surface-2)]/40 p-4 shadow-sm"
-                      >
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0 flex-1">
-                            <div className="font-medium leading-snug">{baseMatchTitle(favorite)}</div>
-                            {favorite.chineseSubtitle ? (
-                              <div className="mt-0.5 text-xs text-muted-foreground">{favorite.chineseSubtitle}</div>
-                            ) : null}
-                            <div className="mt-1 text-xs text-muted-foreground">
-                              {favorite.league} · {formatNBATipOffET(favorite.startTime)}
-                            </div>
-                            <div className="mt-1 text-[10px] text-muted-foreground">
-                              两侧为同一 moneyline 的两个 outcome；仅对价高一侧可下单
-                            </div>
-                          </div>
-                          <div className="shrink-0 pt-0.5">
-                            <PolymarketLink url={favorite.polymarketUrl} />
-                          </div>
-                        </div>
-                        <div className="space-y-2 text-xs">
-                          <div className="text-muted-foreground">开盘</div>
-                          <TwoLineMetric
-                            legs={legs}
-                            renderLine={(m) => (
-                              <span className={m.id === topId ? "font-semibold text-foreground" : ""}>
+                      <Fragment key={row.key}>
+                        {legsOrdered.map((m, legIdx) => {
+                          const held = heldIds.has(m.id);
+                          const spreadOk = m.spread <= params.maxSpread;
+                          const depthOk = passesDepthCheck(m, params);
+                          const amount = m.customAmount ?? m.suggestedAmount;
+                          const tierMeta = m.tier
+                            ? params.tiers.find((t) => t.id === m.tier)
+                            : undefined;
+                          const stopLoss =
+                            m.customStopLoss ??
+                            tierMeta?.defaultStopLoss ??
+                            params.defaultStopLossPct;
+                          return (
+                            <TableRow
+                              key={m.id}
+                              className={cn(
+                                legIdx > 0 &&
+                                  "border-t border-dashed border-primary/25 bg-muted/30",
+                              )}
+                            >
+                              {legIdx === 0 ? (
+                                <TableCell rowSpan={legsOrdered.length} className="align-top">
+                                  <div className="font-medium leading-tight">
+                                    <a
+                                      href={eventRef.polymarketUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-0.5 text-xs font-medium text-primary hover:underline"
+                                    >
+                                      {baseMatchTitle(eventRef)}
+                                    </a>
+                                  </div>
+                                  {eventRef.chineseSubtitle ? (
+                                    <div className="mt-0.5 text-[11px] text-muted-foreground">
+                                      {eventRef.chineseSubtitle}
+                                    </div>
+                                  ) : null}
+                                  <div className="mt-1.5 text-[11px] text-muted-foreground">
+                                    {eventRef.league} · {formatNBATipOffET(eventRef.startTime)}
+                                  </div>
+                                </TableCell>
+                              ) : null}
+                              <TableCell className="max-w-[120px] font-medium leading-tight">
+                                {outcomeShortLabel(m)}
+                              </TableCell>
+                              <TableCell className="text-right tabular-nums text-muted-foreground">
                                 {formatPrice(m.openPrice)}
-                              </span>
-                            )}
-                          />
-                          <div className="text-muted-foreground">现价</div>
-                          <TwoLineMetric
-                            legs={legs}
-                            renderLine={(m) => (
-                              <span className={m.id === topId ? "font-semibold" : ""}>
+                              </TableCell>
+                              <TableCell className="text-right tabular-nums">
                                 {formatPrice(m.midPrice)}
-                              </span>
-                            )}
-                          />
+                              </TableCell>
+                              <TableCell className="text-right tabular-nums">
+                                <span
+                                  className={cn(
+                                    spreadOk
+                                      ? "text-muted-foreground"
+                                      : "text-[color:var(--warning)]",
+                                  )}
+                                >
+                                  {(m.spread * 100).toFixed(2)}%
+                                </span>
+                              </TableCell>
+                              <TableCell className="text-right tabular-nums">
+                                <span
+                                  className={cn(
+                                    depthOk
+                                      ? "text-muted-foreground"
+                                      : "text-[color:var(--warning)]",
+                                  )}
+                                >
+                                  {formatUSD(m.askDepth)}
+                                </span>
+                              </TableCell>
+                              <TableCell className="text-right tabular-nums text-muted-foreground">
+                                {formatUSD(m.volume24h ?? 0)}
+                              </TableCell>
+                              <TableCell className="text-right align-middle">
+                                <Input
+                                  type="number"
+                                  value={amount}
+                                  onChange={(e) =>
+                                    patchMarket(m.id, {
+                                      customAmount: Number(e.target.value),
+                                    })
+                                  }
+                                  className={suggestedInputClass(m, amount)}
+                                />
+                              </TableCell>
+                              <TableCell className="text-right align-middle">
+                                <Input
+                                  type="number"
+                                  value={stopLoss}
+                                  onChange={(e) =>
+                                    patchMarket(m.id, {
+                                      customStopLoss: Number(e.target.value),
+                                    })
+                                  }
+                                  className="h-7 w-16 text-right tabular-nums"
+                                />
+                              </TableCell>
+                              <TableCell className="text-right align-middle">
+                                <Button
+                                  size="sm"
+                                  variant={held ? "secondary" : "default"}
+                                  disabled={
+                                    held ||
+                                    !spreadOk ||
+                                    !depthOk ||
+                                    amount <= 0 ||
+                                    !m.yesTokenId ||
+                                    batchBusy ||
+                                    closeBusy ||
+                                    pendingMarketId === m.id
+                                  }
+                                  onClick={() => void buyMarket(m)}
+                                >
+                                  {pendingMarketId === m.id ? "下单中…" : held ? "已持仓" : "买入"}
+                                </Button>
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })}
+                      </Fragment>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </div>
+          ) : (
+            <div className="grid gap-3 p-4 sm:grid-cols-1 xl:grid-cols-2">
+              {filteredGameRows.map((row: GameRow) => {
+                const { legs, favorite: eventRef } = row;
+                const legsOrdered = orderLegsForDisplay(legs);
+                return (
+                  <div
+                    key={row.key}
+                    className="flex flex-col gap-3 rounded-lg border border-border/80 bg-[color:var(--surface-2)]/40 p-4 shadow-sm"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium leading-snug">{baseMatchTitle(eventRef)}</div>
+                        {eventRef.chineseSubtitle ? (
+                          <div className="mt-0.5 text-xs text-muted-foreground">
+                            {eventRef.chineseSubtitle}
+                          </div>
+                        ) : null}
+                        <div className="mt-2 rounded-md border border-primary/25 bg-primary/5 px-2 py-1.5 text-[11px] leading-snug text-primary">
+                          {favoriteTierCaption(eventRef, params.tiers)}
+                        </div>
+                        <div className="mt-2 text-xs text-muted-foreground">
+                          {eventRef.league} · {formatNBATipOffET(eventRef.startTime)}
+                        </div>
+                      </div>
+                      <div className="shrink-0 pt-0.5">
+                        <PolymarketLink url={eventRef.polymarketUrl} />
+                      </div>
+                    </div>
+                    {legsOrdered.map((m, legIdx) => {
+                      const held = heldIds.has(m.id);
+                      const spreadOk = m.spread <= params.maxSpread;
+                      const depthOk = passesDepthCheck(m, params);
+                      const amount = m.customAmount ?? m.suggestedAmount;
+                      const tierMeta = m.tier
+                        ? params.tiers.find((t) => t.id === m.tier)
+                        : undefined;
+                      const stopLoss =
+                        m.customStopLoss ?? tierMeta?.defaultStopLoss ?? params.defaultStopLossPct;
+                      return (
+                        <div
+                          key={m.id}
+                          className={cn(
+                            "space-y-2 text-xs",
+                            legIdx > 0 && "border-t border-dashed border-primary/25 pt-3",
+                          )}
+                        >
+                          <div className="text-sm font-medium text-foreground">
+                            {outcomeShortLabel(m)}
+                          </div>
                           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                             <div>
+                              <div className="text-muted-foreground">开盘</div>
+                              <div className="tabular-nums font-medium">
+                                {formatPrice(m.openPrice)}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-muted-foreground">现价</div>
+                              <div className="tabular-nums font-medium">
+                                {formatPrice(m.midPrice)}
+                              </div>
+                            </div>
+                            <div>
                               <div className="text-muted-foreground">价差</div>
-                              <TwoLineMetric
-                                legs={legs}
-                                renderLine={(m) => {
-                                  const ok = m.spread <= params.maxSpread;
-                                  return (
-                                    <span
-                                      className={cn(
-                                        "font-medium",
-                                        ok ? "text-muted-foreground" : "text-[color:var(--warning)]",
-                                      )}
-                                    >
-                                      {(m.spread * 100).toFixed(2)}%
-                                    </span>
-                                  );
-                                }}
-                              />
+                              <div
+                                className={cn(
+                                  "tabular-nums font-medium",
+                                  spreadOk
+                                    ? "text-muted-foreground"
+                                    : "text-[color:var(--warning)]",
+                                )}
+                              >
+                                {(m.spread * 100).toFixed(2)}%
+                              </div>
                             </div>
                             <div>
                               <div className="text-muted-foreground">深度</div>
-                              <TwoLineMetric
-                                legs={legs}
-                                renderLine={(m) => {
-                                  const ok = passesDepthCheck(m, params);
-                                  return (
-                                    <span
-                                      className={cn(
-                                        "font-medium",
-                                        ok ? "text-muted-foreground" : "text-[color:var(--warning)]",
-                                      )}
-                                    >
-                                      {formatUSD(m.askDepth)}
-                                    </span>
-                                  );
-                                }}
-                              />
+                              <div
+                                className={cn(
+                                  "tabular-nums font-medium",
+                                  depthOk ? "text-muted-foreground" : "text-[color:var(--warning)]",
+                                )}
+                              >
+                                {formatUSD(m.askDepth)}
+                              </div>
                             </div>
-                            <div className="col-span-2 sm:col-span-2">
+                            <div className="col-span-2 sm:col-span-4">
                               <div className="text-muted-foreground">24h 量</div>
-                              <TwoLineMetric legs={legs} renderLine={(m) => <span>{formatUSD(m.volume24h ?? 0)}</span>} />
+                              <div className="tabular-nums">{formatUSD(m.volume24h ?? 0)}</div>
                             </div>
                           </div>
-                        </div>
-                        <div className="flex flex-wrap items-end justify-between gap-3 border-t border-border/60 pt-3">
-                          <div className="flex flex-wrap items-end gap-3">
-                            <div className="space-y-1">
-                              <div className="text-[11px] text-muted-foreground">建议金额（热门侧）</div>
-                              <Input
-                                type="number"
-                                value={amount}
-                                onChange={(e) =>
-                                  patchMarket(favorite.id, {
-                                    customAmount: Number(e.target.value),
-                                  })
-                                }
-                                className="h-8 w-28 text-right tabular-nums"
-                              />
+                          <div className="flex flex-wrap items-end justify-between gap-3 border-t border-border/40 pt-2">
+                            <div className="flex flex-wrap items-end gap-3">
+                              <div className="space-y-1">
+                                <div className="text-[11px] text-muted-foreground">建议金额</div>
+                                <Input
+                                  type="number"
+                                  value={amount}
+                                  onChange={(e) =>
+                                    patchMarket(m.id, {
+                                      customAmount: Number(e.target.value),
+                                    })
+                                  }
+                                  className={suggestedInputClass(m, amount, "md")}
+                                />
+                              </div>
+                              <div className="space-y-1">
+                                <div className="text-[11px] text-muted-foreground">止损 %</div>
+                                <Input
+                                  type="number"
+                                  value={stopLoss}
+                                  onChange={(e) =>
+                                    patchMarket(m.id, {
+                                      customStopLoss: Number(e.target.value),
+                                    })
+                                  }
+                                  className="h-8 w-20 text-right tabular-nums"
+                                />
+                              </div>
                             </div>
-                            <div className="space-y-1">
-                              <div className="text-[11px] text-muted-foreground">止损 %</div>
-                              <Input
-                                type="number"
-                                value={stopLoss}
-                                onChange={(e) =>
-                                  patchMarket(favorite.id, {
-                                    customStopLoss: Number(e.target.value),
-                                  })
-                                }
-                                className="h-8 w-20 text-right tabular-nums"
-                              />
-                            </div>
+                            <Button
+                              size="sm"
+                              className="min-w-[72px]"
+                              variant={held ? "secondary" : "default"}
+                              disabled={
+                                held ||
+                                !spreadOk ||
+                                !depthOk ||
+                                amount <= 0 ||
+                                !m.yesTokenId ||
+                                batchBusy ||
+                                closeBusy ||
+                                pendingMarketId === m.id
+                              }
+                              onClick={() => void buyMarket(m)}
+                            >
+                              {pendingMarketId === m.id ? "下单中…" : held ? "已持仓" : "买入"}
+                            </Button>
                           </div>
-                          <Button
-                            size="sm"
-                            className="min-w-[72px]"
-                            variant={held ? "secondary" : "default"}
-                            disabled={held || !spreadOk || !depthOk || amount <= 0}
-                            onClick={() => buyMarket(favorite)}
-                          >
-                            {held ? "已持仓" : "买入"}
-                          </Button>
                         </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
-          );
-        })
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
       )}
 
       <div className="sticky bottom-0 -mx-4 border-t bg-background/95 px-4 py-3 backdrop-blur">
@@ -598,7 +794,10 @@ export function MarketsTab() {
           <div className="flex gap-2">
             <AlertDialog>
               <AlertDialogTrigger asChild>
-                <Button size="sm" disabled={!hasDisplayRows}>
+                <Button
+                  size="sm"
+                  disabled={!hasDisplayRows || batchBusy || closeBusy || !!pendingMarketId}
+                >
                   <ShoppingCart className="size-4" /> 一键批量买入
                 </Button>
               </AlertDialogTrigger>
@@ -606,20 +805,32 @@ export function MarketsTab() {
                 <AlertDialogHeader>
                   <AlertDialogTitle>确认批量买入？</AlertDialogTitle>
                   <AlertDialogDescription>
-                    将按当前建议金额买入所有通过深度 / 价差校验的赛事，共计{" "}
-                    {formatUSD(totalPlanned)}。
+                    将向 Polymarket CLOB 提交市价买单，并同步登记到后端监控。仅对「建议金额」不为 0
+                    且通过价差/深度校验的盘口下单。当前拟投入合计约 {formatUSD(totalPlanned)}
+                    （含手动填写金额）。需已在侧栏配置交易账户。
                   </AlertDialogDescription>
                 </AlertDialogHeader>
                 <AlertDialogFooter>
                   <AlertDialogCancel>取消</AlertDialogCancel>
-                  <AlertDialogAction onClick={buyAll}>确认买入</AlertDialogAction>
+                  <AlertDialogAction
+                    onClick={(e) => {
+                      e.preventDefault();
+                      void buyAll();
+                    }}
+                  >
+                    {batchBusy ? "提交中…" : "确认买入"}
+                  </AlertDialogAction>
                 </AlertDialogFooter>
               </AlertDialogContent>
             </AlertDialog>
 
             <AlertDialog>
               <AlertDialogTrigger asChild>
-                <Button size="sm" variant="destructive">
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  disabled={closeBusy || batchBusy || !!pendingMarketId}
+                >
                   <XCircle className="size-4" /> 一键全平
                 </Button>
               </AlertDialogTrigger>
@@ -627,15 +838,18 @@ export function MarketsTab() {
                 <AlertDialogHeader>
                   <AlertDialogTitle>确认全部平仓？</AlertDialogTitle>
                   <AlertDialogDescription>
-                    将按当前市价卖出全部持仓。此操作无法撤销。
+                    将撤销挂单并按市价卖出当前列表中的持仓（与后端已登记仓位一致）。此操作无法撤销。
                   </AlertDialogDescription>
                 </AlertDialogHeader>
                 <AlertDialogFooter>
                   <AlertDialogCancel>取消</AlertDialogCancel>
                   <AlertDialogAction
-                    onClick={() => usePositionsStore.getState().closeAll()}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      void handleCloseAll();
+                    }}
                   >
-                    全部卖出
+                    {closeBusy ? "提交中…" : "全部卖出"}
                   </AlertDialogAction>
                 </AlertDialogFooter>
               </AlertDialogContent>

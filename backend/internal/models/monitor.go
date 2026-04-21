@@ -20,6 +20,8 @@ type PositionSnapshotRow struct {
 	TokenID          string  `json:"tokenId"`
 	Shares           float64 `json:"shares"`
 	CostUSDC         float64 `json:"costUsdc"`
+	StopTrailPct     float64 `json:"stopTrailPct"`
+	OutcomeLabel     string  `json:"outcomeLabel,omitempty"`
 	State            string  `json:"state"`
 	MonitoringActive bool    `json:"monitoringActive"`
 	HighWaterMark    float64 `json:"highWaterMark"`
@@ -27,6 +29,7 @@ type PositionSnapshotRow struct {
 	Ask              float64 `json:"ask,omitempty"`
 	Mid              float64 `json:"mid,omitempty"`
 	UnrealizedMid    float64 `json:"unrealizedMidUsdc"`
+	Paper            bool    `json:"paper,omitempty"`
 }
 
 type RiskConfigSnapshot struct {
@@ -43,6 +46,8 @@ type RegisterPositionRequest struct {
 	AvgEntryPrice    float64 `json:"avgEntryPrice"`
 	CostUSDC         float64 `json:"costUsdc"`
 	StopTrailPct     float64 `json:"stopTrailPct,omitempty"`
+	OutcomeLabel     string  `json:"outcomeLabel,omitempty"`
+	Paper            *bool   `json:"paper,omitempty"`
 }
 
 type PatchRiskConfigRequest struct {

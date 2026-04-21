@@ -31,10 +31,11 @@ dist-ssr
 *.sln
 *.sw?
 
-docs/
+ 
 .idea
 ccccc/
 backend/data
 backend/.env
 
 
+PolymarketDocumentation/

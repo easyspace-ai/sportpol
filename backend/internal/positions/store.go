@@ -13,6 +13,10 @@ type Store struct {
 	cfg      RiskConfig
 	byID     map[string]*Position
 	riskKeys map[string]struct{}
+
+	persistPath  string
+	persistMu    sync.Mutex
+	persistTimer *time.Timer
 }
 
 func NewStore() *Store {
@@ -31,7 +35,6 @@ func (s *Store) RiskConfig() RiskConfig {
 
 func (s *Store) SetRiskConfig(cfg RiskConfig) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if cfg.DefaultStopTrailPct > 0 {
 		s.cfg.DefaultStopTrailPct = cfg.DefaultStopTrailPct
 	}
@@ -41,13 +44,16 @@ func (s *Store) SetRiskConfig(cfg RiskConfig) {
 	if cfg.MinTickDebounceMs > 0 {
 		s.cfg.MinTickDebounceMs = cfg.MinTickDebounceMs
 	}
+	s.mu.Unlock()
+	s.schedulePersist()
 }
 
 // ReplaceRiskConfig overwrites the entire risk block (used by PATCH /risk/config).
 func (s *Store) ReplaceRiskConfig(cfg RiskConfig) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.cfg = cfg
+	s.mu.Unlock()
+	s.schedulePersist()
 }
 
 // TryClaimRiskKey returns true the first time key is used (idempotent close triggers).
@@ -56,11 +62,13 @@ func (s *Store) TryClaimRiskKey(key string) bool {
 		return false
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if _, ok := s.riskKeys[key]; ok {
+		s.mu.Unlock()
 		return false
 	}
 	s.riskKeys[key] = struct{}{}
+	s.mu.Unlock()
+	s.schedulePersist()
 	return true
 }
 
@@ -70,13 +78,13 @@ func (s *Store) ReleaseRiskKey(key string) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	delete(s.riskKeys, key)
+	s.mu.Unlock()
+	s.schedulePersist()
 }
 
 func (s *Store) Upsert(p Position) *Position {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	now := time.Now().UTC()
 	if p.ID == "" {
 		p.ID = randomID()
@@ -93,6 +101,8 @@ func (s *Store) Upsert(p Position) *Position {
 	copy := p
 	s.byID[p.ID] = &copy
 	out := *s.byID[p.ID]
+	s.mu.Unlock()
+	s.schedulePersist()
 	return &out
 }
 
@@ -132,14 +142,16 @@ func (s *Store) ListOpen() []Position {
 
 func (s *Store) Update(id string, fn func(*Position)) (*Position, bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	p, ok := s.byID[id]
 	if !ok {
+		s.mu.Unlock()
 		return nil, false
 	}
 	fn(p)
 	p.UpdatedAt = time.Now().UTC()
 	out := *p
+	s.mu.Unlock()
+	s.schedulePersist()
 	return &out, true
 }
 

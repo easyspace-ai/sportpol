@@ -31,10 +31,15 @@ Polymarket-first NBA trading backend that reuses the team mapping and market mat
 
 - `GET /health`
 - `GET /api/home/markets?league=NBA&status=active`
+- `POST /api/home/ticks`（body: `{ "tokenIds": ["…"] }`，并行 CLOB `GetQuote`，供赛事表轻量刷新）
+- `GET /ws/board`（WebSocket：首条消息 JSON `{"tokenIds":[…]}`，之后约每 2s 推送 `{ "type":"ticks", "quotes": { tokenId: Quote } }`）
 - `GET /markets/nba?home=<team>&away=<team>`
 - `GET /markets/nba/:marketId/quote` (Gin param; same URL shape as `/markets/nba/<id>/quote`)
 - `POST /orders`
 - `GET /orders/{orderId}`
+- `POST /positions`, `GET /positions`（可选 `?paper=true|false` 过滤纸持仓）, `POST /positions/:id/arm`
+- `POST /paper/resolve`（body: `{ "url": "…" }`，支持 `/event/{slug}` 与 `/sports/.../{slug}` 等，由后端解析 slug 后 `EventBySlug`）, `POST /paper/simulate-buy`（纸持仓；**不参与全局止盈**，仅移动止损；触发卖出为 dry-run）
+- `POST /monitor/start`, `POST /monitor/stop`, `GET /monitor/snapshot`
 
 ## Environment
 

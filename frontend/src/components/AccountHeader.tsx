@@ -1,25 +1,77 @@
-import { Link, useNavigate } from "@tanstack/react-router";
-import { LogOut, Wallet } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { Link } from "@tanstack/react-router";
+import { Check, ChevronDown, Loader2, Wallet } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { ThemeToggle } from "./ThemeToggle";
 import { useWalletStore, useParamsStore } from "@/lib/store";
 import { formatUSD } from "@/lib/calc";
+import {
+  type BackendAccountView,
+  setDefaultBackendAccount,
+  syncWalletFromBackend,
+} from "@/lib/polymarket";
+import { cn } from "@/lib/utils";
 
 function shortAddr(a: string) {
   return `${a.slice(0, 6)}…${a.slice(-4)}`;
 }
 
+function displayAddr(a: BackendAccountView) {
+  const raw = (a.proxyWalletAddress || a.eoaAddress || "").trim();
+  return raw ? shortAddr(raw) : "—";
+}
+
 export function AccountHeader() {
   const wallet = useWalletStore();
   const params = useParamsStore((s) => s.params);
-  const navigate = useNavigate();
+
+  const [accounts, setAccounts] = useState<BackendAccountView[]>([]);
+  const [switching, setSwitching] = useState(false);
+
+  const refreshAccounts = useCallback(async () => {
+    const data = await syncWalletFromBackend();
+    if (data?.accounts) setAccounts(data.accounts);
+  }, []);
+
+  useEffect(() => {
+    void refreshAccounts();
+  }, [refreshAccounts]);
 
   const dailyPool = wallet.usdcBalance * (params.dailyBudgetPct / 100);
+  const cashClass = "font-semibold tabular-nums text-emerald-600 dark:text-emerald-400";
 
-  const handleLogout = () => {
-    wallet.disconnect();
-    navigate({ to: "/login" });
+  const alias = wallet.accountLabel?.trim() || "未命名";
+
+  const onPickAccount = async (id: string) => {
+    if (id === wallet.accountId || switching) return;
+    setSwitching(true);
+    try {
+      await setDefaultBackendAccount(id);
+      await refreshAccounts();
+    } finally {
+      setSwitching(false);
+    }
   };
+
+  const walletTrigger = (
+    <div className="text-left">
+      <div className="text-muted-foreground">
+        钱包 · <span className="font-medium text-foreground">{alias}</span>
+      </div>
+      <div className="flex items-center gap-0.5 font-mono text-[11px] text-foreground/90">
+        {wallet.address ? shortAddr(wallet.address) : "未配置"}
+        {accounts.length > 0 && (
+          <ChevronDown className="size-3 shrink-0 opacity-60" aria-hidden />
+        )}
+      </div>
+    </div>
+  );
 
   return (
     <header className="sticky top-0 z-40 border-b bg-background/80 backdrop-blur supports-[backdrop-filter]:bg-background/60">
@@ -39,8 +91,30 @@ export function AccountHeader() {
         <div className="flex items-center gap-3">
           <div className="hidden items-center gap-4 rounded-lg border bg-card px-3 py-1.5 text-xs sm:flex">
             <div>
-              <div className="text-muted-foreground">USDC</div>
-              <div className="font-semibold tabular-nums">{formatUSD(wallet.usdcBalance)}</div>
+              <div className="text-muted-foreground">资产组合</div>
+              <div className={cashClass}>{formatUSD(wallet.portfolioValue)}</div>
+            </div>
+            <div className="h-6 w-px bg-border" />
+            <div className="min-w-0">
+              <div className="text-muted-foreground">现金</div>
+              <div className={cashClass}>{formatUSD(wallet.usdcBalance)}</div>
+              {wallet.balanceNote ? (
+                <div
+                  className={cn(
+                    "mt-0.5 max-w-[16rem] truncate text-[10px] leading-tight",
+                    /链上|不可用/i.test(wallet.balanceNote)
+                      ? "text-amber-600 dark:text-amber-400"
+                      : "text-muted-foreground",
+                  )}
+                  title={wallet.balanceNote}
+                >
+                  {wallet.balanceNote}
+                </div>
+              ) : (
+                <div className="mt-0.5 text-[10px] text-muted-foreground/80">
+                  下单以 Polymarket CLOB 可抵押余额为准（非仅链上钱包余额）
+                </div>
+              )}
             </div>
             <div className="h-6 w-px bg-border" />
             <div>
@@ -48,20 +122,55 @@ export function AccountHeader() {
               <div className="font-semibold tabular-nums text-primary">{formatUSD(dailyPool)}</div>
             </div>
             <div className="h-6 w-px bg-border" />
-            <div>
-              <div className="text-muted-foreground">钱包</div>
-              <div className="font-mono text-[11px]">
-                {wallet.address ? shortAddr(wallet.address) : "未连接"}
-              </div>
+            <div className="min-w-0">
+              {accounts.length > 0 ? (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      disabled={switching}
+                      className={cn(
+                        "w-full max-w-[11rem] rounded-md px-1 py-0.5 text-left outline-none",
+                        "transition-colors hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring",
+                        switching && "pointer-events-none opacity-70",
+                      )}
+                    >
+                      <div className="flex items-start gap-1.5">
+                        {switching ? (
+                          <Loader2 className="mt-0.5 size-3.5 shrink-0 animate-spin text-muted-foreground" />
+                        ) : null}
+                        {walletTrigger}
+                      </div>
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-[min(100vw-2rem,20rem)]">
+                    {accounts.map((a) => (
+                      <DropdownMenuItem
+                        key={a.id}
+                        className="flex cursor-pointer flex-col items-start gap-0.5 py-2"
+                        onSelect={() => {
+                          void onPickAccount(a.id);
+                        }}
+                      >
+                        <div className="flex w-full items-center gap-2">
+                          <span className="font-medium">{a.label?.trim() || "未命名"}</span>
+                          {a.isDefault && <Check className="ml-auto size-4 shrink-0 text-primary" />}
+                        </div>
+                        <span className="font-mono text-[11px] text-muted-foreground">{displayAddr(a)}</span>
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              ) : (
+                walletTrigger
+              )}
             </div>
           </div>
 
           <ThemeToggle />
-          {wallet.address && (
-            <Button variant="ghost" size="icon" onClick={handleLogout} aria-label="退出">
-              <LogOut className="size-4" />
-            </Button>
-          )}
+          <Button variant="outline" size="sm" className="text-xs" onClick={() => void refreshAccounts()}>
+            刷新余额
+          </Button>
         </div>
       </div>
     </header>

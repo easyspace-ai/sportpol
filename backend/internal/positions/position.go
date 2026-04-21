@@ -30,6 +30,10 @@ type Position struct {
 	GameStartAt      time.Time `json:"gameStartAt,omitempty"`
 	CreatedAt        time.Time `json:"createdAt"`
 	UpdatedAt        time.Time `json:"updatedAt"`
+	// Paper marks a simulated position: risk sells use trading dry-run (no CLOB order).
+	Paper bool `json:"paper,omitempty"`
+	// OutcomeLabel is a short UI label for the held side (e.g. team name), optional.
+	OutcomeLabel string `json:"outcomeLabel,omitempty"`
 }
 
 // RiskConfig is global monitor configuration (hot-reload via PATCH).

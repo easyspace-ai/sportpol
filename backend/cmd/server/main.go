@@ -8,8 +8,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
+	"liujie/backend/internal/accounts"
 	"liujie/backend/internal/application/board"
 	"liujie/backend/internal/application/match"
+	"liujie/backend/internal/application/paper"
 	"liujie/backend/internal/config"
 	"liujie/backend/internal/delivery/httpserver"
 	"liujie/backend/internal/infrastructure/polymarket"
@@ -24,6 +26,12 @@ import (
 func main() {
 	_ = godotenv.Load()
 	cfg := config.Load()
+
+	accStore, err := accounts.NewFileStore(cfg.AccountsFile)
+	if err != nil {
+		slog.Error("accounts store", "err", err)
+		panic(err)
+	}
 
 	logMgr, err := logging.Init(cfg.Logging)
 	if err != nil {
@@ -42,7 +50,7 @@ func main() {
 		panic(err)
 	}
 
-	polySvc, err := polymarket.NewService(cfg)
+	polySvc, err := polymarket.NewService(cfg, accStore)
 	if err != nil {
 		slog.Error("init polymarket", "err", err)
 		panic(err)
@@ -52,7 +60,21 @@ func main() {
 	boardSvc := board.NewService(polySvc, teams)
 	memStore := store.NewMemoryStore()
 	tradingSvc := trading.NewService(polySvc, memStore)
-	posStore := positions.NewStore()
+	var posStore *positions.Store
+	pf := strings.TrimSpace(cfg.PositionsFile)
+	if pf == "" || pf == "-" {
+		posStore = positions.NewStore()
+		slog.Info("positions_store", "mode", "memory")
+	} else {
+		var perr error
+		posStore, perr = positions.NewFileBackedStore(pf)
+		if perr != nil {
+			slog.Error("positions store", "path", pf, "err", perr)
+			panic(perr)
+		}
+		slog.Info("positions_store", "mode", "file", "path", pf)
+	}
+	paperSvc := paper.NewService(polySvc, posStore)
 	hub := realtime.NewHub()
 	coord := monitor.NewCoordinator(polySvc, posStore, tradingSvc, hub)
 
@@ -64,6 +86,15 @@ func main() {
 		Pos:     posStore,
 		Monitor: coord,
 		Hub:     hub,
+		Paper:   paperSvc,
+
+		Accounts:   accStore,
+		PolygonRPC: cfg.PolygonRPCURL,
+
+		ReloadPolyAuth:       polySvc.ReloadTradingAuth,
+		DeriveTradingAccount: polySvc.DeriveTradingAccount,
+		AccountUSDCBalance:   polySvc.CollateralUSDCBalance,
+		PortfolioValueUSDC:   polySvc.PortfolioValueUSDC,
 	}
 	router := httpserver.NewRouter(deps)
 

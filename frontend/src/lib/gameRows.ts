@@ -1,4 +1,4 @@
-import type { Market, MarketsSortDir, MarketsSortKey, PriceTier } from "./types";
+import type { Market, MarketsSortDir, MarketsSortKey } from "./types";
 
 export type GameRow = {
   key: string;
@@ -74,16 +74,6 @@ export function sortGameRows(list: GameRow[], key: MarketsSortKey, dir: MarketsS
         break;
     }
     if (c !== 0) return mul * c;
-    return baseMatchTitle(fa).localeCompare(baseMatchTitle(fb), "zh-Hans");
+	return baseMatchTitle(fa).localeCompare(baseMatchTitle(fb), "zh-Hans");
   });
-}
-
-export function gameRowsByTier(enriched: Market[]): Record<PriceTier, GameRow[]> {
-  const rows = groupMarketsForDisplay(enriched);
-  const g: Record<PriceTier, GameRow[]> = { A: [], B: [], C: [] };
-  for (const row of rows) {
-    const t = row.favorite.tier;
-    if (t) g[t].push(row);
-  }
-  return g;
 }

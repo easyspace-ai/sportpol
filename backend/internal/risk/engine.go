@@ -9,7 +9,6 @@ import (
 	"liujie/backend/internal/feed"
 	"liujie/backend/internal/models"
 	"liujie/backend/internal/positions"
-	"liujie/backend/internal/trading"
 )
 
 // SnapshotSink receives portfolio JSON after each evaluation.
@@ -20,14 +19,14 @@ type SnapshotSink interface {
 // Engine evaluates trailing stops and global take-profit on each price tick.
 type Engine struct {
 	pos   *positions.Store
-	trade *trading.Service
+	trade Trader
 	sink  SnapshotSink
 
 	mu     sync.Mutex
 	prices map[string]feed.Tick
 }
 
-func NewEngine(pos *positions.Store, trade *trading.Service, sink SnapshotSink) *Engine {
+func NewEngine(pos *positions.Store, trade Trader, sink SnapshotSink) *Engine {
 	if sink == nil {
 		sink = noopSink{}
 	}
@@ -91,7 +90,7 @@ func (e *Engine) applyTrailingStops(ctx context.Context) {
 		if !e.pos.TryClaimRiskKey(key) {
 			continue
 		}
-		_, err := e.trade.MarketSellShares(ctx, ref.TokenID, ref.Shares, false)
+		_, err := e.trade.MarketSellShares(ctx, ref.TokenID, ref.Shares, ref.Paper)
 		if err != nil {
 			e.pos.ReleaseRiskKey(key)
 			continue
@@ -102,15 +101,23 @@ func (e *Engine) applyTrailingStops(ctx context.Context) {
 	}
 }
 
+// applyGlobalTakeProfit only considers non-paper (live) positions. Paper positions are for
+// simulation and must exit via trailing stop (dry-run), not portfolio-wide global TP.
 func (e *Engine) applyGlobalTakeProfit(ctx context.Context) {
 	open := e.pos.ListOpen()
-	if len(open) == 0 {
+	live := make([]positions.Position, 0, len(open))
+	for _, p := range open {
+		if !p.Paper {
+			live = append(live, p)
+		}
+	}
+	if len(live) == 0 {
 		return
 	}
 	cfg := e.pos.RiskConfig()
 	var totalCost, totalBid float64
 	allPriced := true
-	for _, p := range open {
+	for _, p := range live {
 		totalCost += p.CostUSDC
 		tick, ok := e.price(p.TokenID)
 		if !ok || tick.Bid <= 0 {
@@ -134,8 +141,8 @@ func (e *Engine) applyGlobalTakeProfit(ctx context.Context) {
 		e.pos.ReleaseRiskKey(key)
 		return
 	}
-	for _, p := range open {
-		_, _ = e.trade.MarketSellShares(ctx, p.TokenID, p.Shares, false)
+	for _, p := range live {
+		_, _ = e.trade.MarketSellShares(ctx, p.TokenID, p.Shares, p.Paper)
 		_, _ = e.pos.Update(p.ID, func(x *positions.Position) {
 			x.State = positions.StateGlobalFlat
 		})
@@ -176,6 +183,8 @@ func (e *Engine) BuildSnapshot() models.PortfolioSnapshot {
 			TokenID:          p.TokenID,
 			Shares:           p.Shares,
 			CostUSDC:         p.CostUSDC,
+			StopTrailPct:     p.StopTrailPct,
+			OutcomeLabel:     p.OutcomeLabel,
 			State:            string(p.State),
 			MonitoringActive: p.MonitoringActive,
 			HighWaterMark:    p.HighWaterMark,
@@ -183,8 +192,13 @@ func (e *Engine) BuildSnapshot() models.PortfolioSnapshot {
 			Ask:              ask,
 			Mid:              mid,
 			UnrealizedMid:    unrealized,
+			Paper:            p.Paper,
 		})
 		if p.State != positions.StateOpen {
+			continue
+		}
+		// Portfolio totals + global TP progress match applyGlobalTakeProfit (live only).
+		if p.Paper {
 			continue
 		}
 		totalCost += p.CostUSDC
